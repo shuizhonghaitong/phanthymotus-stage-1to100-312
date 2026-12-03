@@ -12,11 +12,13 @@ import io
 import json
 import logging
 import os
+import re
 import select
 import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import wave
 from pathlib import Path
 
@@ -30,6 +32,53 @@ DEFAULT_NUMERIC_MANIFEST = "/opt/asr-models/icefall/manifest.json"
 LANGUAGES = ("en", "zh", "ja", "fr", "de", "es", "ru", "th")
 CALL_TIMEOUT_S = 130.0
 LOAD_TIMEOUT_S = 60.0
+
+_SEPARATORS = r"[\s,.;:!?、。，！？]+"
+_WORD_LOOPS = re.compile(
+    r"(?<![^\s,.;:!?、。，！？])([^\s,.;:!?、。，！？]+(?:" + _SEPARATORS
+    + r"[^\s,.;:!?、。，！？]+)*?)"
+    r"(?:" + _SEPARATORS + r"\1)+(?![^\s,.;:!?、。，！？])")
+_CHAR_TRIPLES = re.compile(r"(.{2,}?)(?:\1){2,}", re.DOTALL)
+_CHAR_DOUBLES = re.compile(r"([^\s]{15,}?)(?:\1)+")
+
+
+def _strip_repetition_loops(text: str, language: str = "") -> str:
+    """Remove exact consecutive loops, without changing short doubles/numbers.
+
+    Case and Unicode spelling remain untouched. Shortest periods are tried
+    first; substitutions are non-overlapping and iterated to a fixed point.
+    Language is deliberately not a gate: Whisper can hallucinate another script.
+    """
+    def counts(unit):
+        chars = [c for c in unit if not c.isspace()
+                 and unicodedata.category(c)[0] not in "PS"]
+        return len(chars), sum(not c.isdigit() for c in chars)
+
+    def words(match):
+        unit = match[1]
+        size, letters = counts(unit)
+        # Count occurrences by their exact matched unit, not word count.
+        repeats = len(re.findall(re.escape(unit), match[0]))
+        if letters >= 2 and (repeats >= 3 or size >= 15
+                             or len(unit.split()) >= 4):
+            return unit
+        return match[0]
+
+    def triples(match):
+        return match[1] if counts(match[1])[1] >= 2 else match[0]
+
+    def doubles(match):
+        size, letters = counts(match[1])
+        return match[1] if size >= 15 and letters >= 2 else match[0]
+
+    text = text.strip()
+    while True:
+        cleaned = _WORD_LOOPS.sub(words, text)
+        cleaned = _CHAR_TRIPLES.sub(triples, cleaned)
+        cleaned = _CHAR_DOUBLES.sub(doubles, cleaned).strip()
+        if cleaned == text:
+            return cleaned
+        text = cleaned
 
 
 class WhisperTurboAdapter:
@@ -157,6 +206,7 @@ class WhisperTurboAdapter:
         self.last_language = detected or None
         self.last_language_probability = None
         text = str(reply.get("raw_text") or "").strip()
+        text = _strip_repetition_loops(text, detected)
         return self._render(text, detected), detected
 
     def transcribe(self, wav_bytes: bytes, language: str = "auto") -> str:
